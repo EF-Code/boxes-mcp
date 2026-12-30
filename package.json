@@ -44,10 +44,12 @@
     "verify": "npm test && npm run build && npm pack --dry-run"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.30.0"
+    "@modelcontextprotocol/sdk": "^1.30.0",
+    "pngjs": "^7.0.0"
   },
   "devDependencies": {
     "@types/node": "^22.7.5",
+    "@types/pngjs": "^6.0.5",
     "@vitest/coverage-v8": "^3.2.4",
     "typescript": "^5.6.3",
     "vitest": "^3.2.4"
