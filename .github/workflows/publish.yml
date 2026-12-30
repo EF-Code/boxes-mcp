@@ -113,7 +113,7 @@ jobs:
     needs: build
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
@@ -131,6 +131,7 @@ jobs:
           path: release
 
       - name: Validate the artifact and registry state
+        id: check
         env:
           VERSION: ${{ needs.build.outputs.version }}
           EXPECTED_INTEGRITY: ${{ needs.build.outputs.integrity }}
@@ -139,9 +140,19 @@ jobs:
           tarball="release/boxes-mcp-$VERSION.tgz"
           actual=$(node -e 'const fs=require("node:fs"), crypto=require("node:crypto"); console.log("sha512-"+crypto.createHash("sha512").update(fs.readFileSync(process.argv[1])).digest("base64"))' "$tarball")
           test "$actual" = "$EXPECTED_INTEGRITY"
-          npm view boxes-mcp versions --json | node -e 'let s=""; process.stdin.on("data",d=>s+=d); process.stdin.on("end",()=>{const v=JSON.parse(s); if([v].flat().includes(process.env.VERSION)){console.error("Version already exists");process.exit(1)}})'
+          versions=$(npm view boxes-mcp versions --json --prefer-online)
+          exists=$(printf '%s' "$versions" | node -e 'let s=""; process.stdin.on("data",d=>s+=d); process.stdin.on("end",()=>console.log([JSON.parse(s)].flat().includes(process.env.VERSION)))')
+          if [ "$exists" = true ]; then
+            published=$(npm view "boxes-mcp@$VERSION" dist.integrity --prefer-online)
+            test "$published" = "$EXPECTED_INTEGRITY"
+            echo 'Version already published with identical integrity; skipping upload.'
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Publish with npm trusted publishing
+        if: steps.check.outputs.already_published != 'true'
         env:
           VERSION: ${{ needs.build.outputs.version }}
         run: npm publish "./release/boxes-mcp-$VERSION.tgz" --access public --ignore-scripts
@@ -151,13 +162,18 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
           EXPECTED_INTEGRITY: ${{ needs.build.outputs.integrity }}
         run: |
-          for attempt in 1 2 3 4 5; do
-            actual=$(npm view "boxes-mcp@$VERSION" dist.integrity 2>/dev/null || true)
+          for attempt in {1..24}; do
+            actual=$(npm view "boxes-mcp@$VERSION" dist.integrity --prefer-online --fetch-retries=0 2>/dev/null || true)
             if [ "$actual" = "$EXPECTED_INTEGRITY" ]; then
               echo "Verified boxes-mcp@$VERSION on npm"
               exit 0
             fi
-            sleep 10
+            if [ -n "$actual" ]; then
+              echo "Registry integrity differs from the verified tarball" >&2
+              exit 1
+            fi
+            echo "Waiting for npm registry propagation (attempt $attempt/24)"
+            sleep 15
           done
           echo "Published version integrity could not be confirmed" >&2
           exit 1
