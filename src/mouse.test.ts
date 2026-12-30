@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as exec from "./exec.js";
 import { qmpEventsForTest, sendMouse } from "./mouse.js";
+import { resetQmpProbeCacheForTest } from "./qmp.js";
 import * as display from "./display.js";
 
 vi.mock("./exec.js");
@@ -10,7 +11,10 @@ vi.mock("./libvirt.js", () => ({
 }));
 
 describe("mouse actions", () => {
-  beforeEach(() => vi.resetAllMocks());
+  beforeEach(() => {
+    vi.resetAllMocks();
+    resetQmpProbeCacheForTest();
+  });
 
   it("builds a bounded absolute click sequence", () => {
     expect(qmpEventsForTest({
@@ -33,11 +37,9 @@ describe("mouse actions", () => {
       .mockResolvedValueOnce({ stdout: '{"return":[{"name":"input-send-event"}]}', stderr: "" })
       .mockResolvedValueOnce({ stdout: '{"return":[{"name":"QEMU USB Tablet","absolute":true}]}', stderr: "" })
       .mockResolvedValueOnce({ stdout: '{"return":{}}', stderr: "" });
-    vi.mocked(display.displayEndpoint).mockResolvedValue({
-      display: "spice://127.0.0.1:5900", protocol: "spice", host: "127.0.0.1", port: 5900
-    });
-    const result = await sendMouse({ nameOrUuid: "vm", action: "move", x: 0.1, y: 0.2, backend: "qmp" });
-    expect(result).toMatchObject({ ok: true, backend: "qmp", action: "move", head: 0, display: "spice://127.0.0.1:5900" });
+    const result = await sendMouse({ nameOrUuid: "vm-move", action: "move", x: 0.1, y: 0.2, backend: "qmp" });
+    expect(result).toMatchObject({ ok: true, backend: "qmp", action: "move", head: 0, display: undefined });
+    expect(display.displayEndpoint).not.toHaveBeenCalled();
     expect(vi.mocked(exec.sh).mock.calls).toHaveLength(4);
     const request = JSON.parse(vi.mocked(exec.sh).mock.calls[3][1][5]);
     expect(request.execute).toBe("input-send-event");
