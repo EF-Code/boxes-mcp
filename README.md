@@ -42,7 +42,7 @@ separate, evidence-backed providers rather than inferred from the libvirt implem
 
 - Ubuntu 22.04/24.04 (or compatible Linux distribution)
 - libvirt-daemon-system, qemu-kvm installed
-- Node.js 18+ and npm
+- Node.js 18+ and npm for the published package (Node.js 20.19+ or 22.12+ for source development and tests)
 - User in `libvirt` and `kvm` groups
 - `virsh` available on `PATH` for lifecycle, screenshot, keyboard, and QMP fallback operations
 

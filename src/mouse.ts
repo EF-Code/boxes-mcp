@@ -71,11 +71,13 @@ function buttonEvent(button: QmpButton, down: boolean): QmpInputEvent {
   return { type: "btn", data: { button, down } };
 }
 
-function eventsForRequest(request: MouseRequest): QmpInputEvent[] {
+function batchesForRequest(request: MouseRequest): QmpInputEvent[][] {
   const events = coordinateEvents(request);
-  if (request.action === "move") return events;
+  if (request.action === "move") return [events];
   if (request.action === "click") {
-    return [...events, buttonEvent(request.button as MouseButton, true), buttonEvent(request.button as MouseButton, false)];
+    // QEMU synchronizes the USB tablet only once per input-send-event.
+    const button = request.button as MouseButton;
+    return [[...events, buttonEvent(button, true)], [buttonEvent(button, false)]];
   }
 
   for (const [delta, positiveButton, negativeButton] of [
@@ -87,13 +89,14 @@ function eventsForRequest(request: MouseRequest): QmpInputEvent[] {
       events.push(buttonEvent(button, true), buttonEvent(button, false));
     }
   }
-  return events;
+  return [events];
 }
 
-export async function sendMouse(value: unknown): Promise<Record<string, unknown>> {
-  const request = parseMouseRequest(value);
-  await requireRunningDomain(request.nameOrUuid);
+// A press and its release must be atomic with respect to all other mouse
+// requests for the same domain, including requests using a different backend.
+const mouseQueues = new Map<string, Promise<void>>();
 
+async function sendMouseRequest(request: MouseRequest): Promise<Record<string, unknown>> {
   let endpoint: DisplayEndpoint | undefined;
   if (request.backend === "spice" || (request.backend === "auto" && spiceHelperConfigured())) {
     try {
@@ -161,7 +164,15 @@ export async function sendMouse(value: unknown): Promise<Record<string, unknown>
 
   // Auto remains QMP until the persistent helper can prove an active SPICE inputs channel.
   const qmpDevice = await probeQmp(request.nameOrUuid);
-  await sendQmpInput(request.nameOrUuid, eventsForRequest(request));
+  const [input, release] = batchesForRequest(request);
+  try {
+    await sendQmpInput(request.nameOrUuid, input);
+    if (release) await sendQmpInput(request.nameOrUuid, release);
+  } catch (error) {
+    // A lost reply may leave the button held. Never replay the press.
+    if (release) await sendQmpInput(request.nameOrUuid, release).catch(() => {});
+    throw error;
+  }
   return {
     ok: true,
     backend: "qmp",
@@ -178,6 +189,22 @@ export async function sendMouse(value: unknown): Promise<Record<string, unknown>
   };
 }
 
+export async function sendMouse(value: unknown): Promise<Record<string, unknown>> {
+  const request = parseMouseRequest(value);
+  const domain = await requireRunningDomain(request.nameOrUuid);
+  const key = domain.UUID?.trim().toLowerCase() || request.nameOrUuid;
+  const previous = mouseQueues.get(key) ?? Promise.resolve();
+  const operation = previous.then(() => sendMouseRequest(request));
+  // Keep a settled tail even when a request fails, so later requests can proceed.
+  const tail = operation.then(() => undefined, () => undefined);
+  mouseQueues.set(key, tail);
+  try {
+    return await operation;
+  } finally {
+    if (mouseQueues.get(key) === tail) mouseQueues.delete(key);
+  }
+}
+
 export function qmpEventsForTest(value: unknown): QmpInputEvent[] {
-  return eventsForRequest(parseMouseRequest(value));
+  return batchesForRequest(parseMouseRequest(value)).flat();
 }

@@ -1,6 +1,7 @@
 import { mkdir, mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PNG } from "pngjs";
 import { BoxesError } from "./errors.js";
 import { requireNameOrUuid, boundedInteger, asRecord, enumValue, parseEnvironmentInteger } from "./validation.js";
 import { requireRunningDomain } from "./libvirt.js";
@@ -36,8 +37,8 @@ export function parseScreenshotRequest(value: unknown): ScreenshotRequest {
   };
 }
 
-function ppmTokenize(data: Buffer): string[] {
-  const header = data.subarray(0, Math.min(data.length, 64 * 1024)).toString("ascii");
+function parsePpmHeader(data: Buffer) {
+  const header = data.subarray(0, 64 * 1024).toString("latin1");
   const tokens: string[] = [];
   let index = 0;
   while (index < header.length && tokens.length < 4) {
@@ -51,11 +52,6 @@ function ppmTokenize(data: Buffer): string[] {
     if (index === start) break;
     tokens.push(header.slice(start, index));
   }
-  return tokens;
-}
-
-function ppmType(data: Buffer): { mimeType: string; width: number; height: number } {
-  const tokens = ppmTokenize(data);
   const magic = tokens[0];
   if (!magic || !/^P[1-6]$/.test(magic) || tokens.length < 3) {
     throw new BoxesError("BACKEND_UNAVAILABLE", "The screenshot contains a malformed PPM header");
@@ -69,13 +65,44 @@ function ppmType(data: Buffer): { mimeType: string; width: number; height: numbe
   if (magic !== "P1" && magic !== "P4" && tokens.length < 4) {
     throw new BoxesError("BACKEND_UNAVAILABLE", "The screenshot contains a malformed PPM max value");
   }
-  if (magic !== "P1" && magic !== "P4") {
-    const maxValue = Number(tokens[3]);
-    if (!Number.isInteger(maxValue) || maxValue < 1 || maxValue > 65535) {
-      throw new BoxesError("BACKEND_UNAVAILABLE", "The screenshot contains an invalid PPM max value");
+  const maxValue = magic === "P1" || magic === "P4" ? 1 : Number(tokens[3]);
+  if (!Number.isInteger(maxValue) || maxValue < 1 || maxValue > 65535) {
+    throw new BoxesError("BACKEND_UNAVAILABLE", "The screenshot contains an invalid PPM max value");
+  }
+  return { width, height, maxValue, headerEnd: index };
+}
+
+function ppmToPng(data: Buffer): Buffer {
+  const { width, height, maxValue, headerEnd } = parsePpmHeader(data);
+  const samples = width * height * 3;
+  const stride = maxValue > 255 ? 2 : 1;
+  const rasterBytes = samples * stride;
+  // A comment can precede the single whitespace separator after maxval.
+  let separator = headerEnd;
+  if (data[separator] === 35) {
+    while (separator < data.length && data[separator] !== 13 && data[separator] !== 10) separator++;
+  }
+  if (separator >= data.length || !/[ \t\r\n\v\f]/.test(String.fromCharCode(data[separator]))) {
+    throw new BoxesError("BACKEND_UNAVAILABLE", "Missing PPM pixel separator");
+  }
+  // A libvirt screenshot is a single image. Accept CRLF only when the exact
+  // raster length needs both bytes; otherwise an LF can be the first sample.
+  let offset = separator + 1;
+  if (data[separator] === 13 && data[offset] === 10 && data.length - offset === rasterBytes + 1) offset++;
+  if (data.length - offset !== rasterBytes) {
+    throw new BoxesError("BACKEND_UNAVAILABLE", "The screenshot contains an invalid PPM raster length");
+  }
+  const rgb = data.subarray(offset, offset + samples);
+  if (maxValue !== 255) {
+    // Scale in place: the 16-bit source is always read ahead of the 8-bit output.
+    for (let i = 0; i < samples; i++) {
+      const sample = data.readUIntBE(offset + i * stride, stride);
+      if (sample > maxValue) throw new BoxesError("BACKEND_UNAVAILABLE", "PPM sample exceeds max value");
+      rgb[i] = Math.round(sample * 255 / maxValue);
     }
   }
-  return { mimeType: "image/x-portable-pixmap", width, height };
+  const png = Object.assign(new PNG(), { width, height, data: rgb });
+  return PNG.sync.write(png, { colorType: 2, inputColorType: 2, inputHasAlpha: false });
 }
 
 function imageType(data: Buffer): { mimeType: string; width?: number; height?: number } {
@@ -96,7 +123,10 @@ function imageType(data: Buffer): { mimeType: string; width?: number; height?: n
     };
   }
   const header = data.subarray(0, 2).toString("ascii");
-  if (/^P[123456]$/.test(header)) return ppmType(data);
+  if (/^P[123456]$/.test(header)) {
+    const { width, height } = parsePpmHeader(data);
+    return { mimeType: "image/x-portable-pixmap", width, height };
+  }
   throw new BoxesError("BACKEND_UNAVAILABLE", "The screenshot format is not supported by MCP");
 }
 
@@ -137,9 +167,15 @@ export async function captureScreenshot(value: unknown): Promise<ScreenshotResul
     if (outputStat.size > maxBytes) {
       throw new BoxesError("ARTIFACT_TOO_LARGE", `Screenshot exceeds ${maxBytes} bytes`);
     }
-    const data = await readFile(outputPath);
+    let data = await readFile(outputPath);
     if (data.length > maxBytes) {
       throw new BoxesError("ARTIFACT_TOO_LARGE", `Screenshot exceeds ${maxBytes} bytes`);
+    }
+    if (data.toString("latin1", 0, 2) === "P6") {
+      data = ppmToPng(data);
+      if (data.length > maxBytes) {
+        throw new BoxesError("ARTIFACT_TOO_LARGE", `Screenshot exceeds ${maxBytes} bytes`);
+      }
     }
     const type = imageType(data);
     return {
