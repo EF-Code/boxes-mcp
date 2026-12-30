@@ -2,7 +2,7 @@ import { BoxesError } from "./errors.js";
 import { parseCoordinates, asRecord, boundedInteger, enumValue, requireNameOrUuid } from "./validation.js";
 import { absoluteCoordinate, pixelCoordinate, probeQmp, sendQmpInput, type QmpButton, type QmpInputEvent } from "./qmp.js";
 import { requireRunningDomain } from "./libvirt.js";
-import { displayEndpoint } from "./display.js";
+import { displayEndpoint, type DisplayEndpoint } from "./display.js";
 import { callSpiceHelper, parseSpiceMouseResult, spiceHelperConfigured, spiceHelperStatus } from "./spice.js";
 
 export type MouseAction = "move" | "click" | "scroll";
@@ -94,11 +94,13 @@ export async function sendMouse(value: unknown): Promise<Record<string, unknown>
   const request = parseMouseRequest(value);
   await requireRunningDomain(request.nameOrUuid);
 
-  let endpoint;
-  try {
-    endpoint = await displayEndpoint(request.nameOrUuid);
-  } catch (error) {
-    if (request.backend === "spice" || !(error instanceof BoxesError) || error.code !== "UNSUPPORTED_DISPLAY") throw error;
+  let endpoint: DisplayEndpoint | undefined;
+  if (request.backend === "spice" || (request.backend === "auto" && spiceHelperConfigured())) {
+    try {
+      endpoint = await displayEndpoint(request.nameOrUuid);
+    } catch (error) {
+      if (request.backend === "spice" || !(error instanceof BoxesError) || error.code !== "UNSUPPORTED_DISPLAY") throw error;
+    }
   }
 
   if (request.backend === "spice" || (request.backend === "auto" && endpoint?.protocol === "spice" && spiceHelperConfigured())) {

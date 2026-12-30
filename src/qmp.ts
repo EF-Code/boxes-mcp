@@ -68,17 +68,44 @@ export async function qmpExecute(
   return response.return;
 }
 
+const QMP_PROBE_TTL_MS = 30_000;
+
+interface CachedQmpProbe {
+  device: QmpMouseDevice;
+  expiresAt: number;
+}
+
+const qmpProbeCache = new Map<string, CachedQmpProbe>();
+
+export function invalidateQmpProbe(nameOrUuid: string): void {
+  qmpProbeCache.delete(nameOrUuid);
+}
+
+export function resetQmpProbeCacheForTest(): void {
+  qmpProbeCache.clear();
+}
+
 export async function probeQmp(nameOrUuid: string): Promise<QmpMouseDevice> {
-  const commands = await queryQmpCommands(nameOrUuid);
-  if (!commands.some(command => command.name === "input-send-event")) {
-    throw new BoxesError("QMP_COMMAND_UNSUPPORTED", "QMP does not support input-send-event");
+  const cached = qmpProbeCache.get(nameOrUuid);
+  if (cached && cached.expiresAt > Date.now()) return cached.device;
+  qmpProbeCache.delete(nameOrUuid);
+
+  try {
+    const commands = await queryQmpCommands(nameOrUuid);
+    if (!commands.some(command => command.name === "input-send-event")) {
+      throw new BoxesError("QMP_COMMAND_UNSUPPORTED", "QMP does not support input-send-event");
+    }
+    const devices = await queryQmpMice(nameOrUuid);
+    const device = devices.find(candidate => candidate.absolute === true);
+    if (!device) {
+      throw new BoxesError("QMP_COMMAND_UNSUPPORTED", "QMP has no absolute pointer device");
+    }
+    qmpProbeCache.set(nameOrUuid, { device, expiresAt: Date.now() + QMP_PROBE_TTL_MS });
+    return device;
+  } catch (error) {
+    qmpProbeCache.delete(nameOrUuid);
+    throw error;
   }
-  const devices = await queryQmpMice(nameOrUuid);
-  const device = devices.find(candidate => candidate.absolute === true);
-  if (!device) {
-    throw new BoxesError("QMP_COMMAND_UNSUPPORTED", "QMP has no absolute pointer device");
-  }
-  return device;
 }
 
 export async function queryQmpCommands(nameOrUuid: string): Promise<QmpCommandInfo[]> {
@@ -117,5 +144,10 @@ export async function sendQmpInput(nameOrUuid: string, events: QmpInputEvent[]):
   if (events.length === 0 || events.length > 64) {
     throw new BoxesError("INVALID_ARGUMENT", "QMP input event batches must contain between 1 and 64 events");
   }
-  await qmpExecute(nameOrUuid, "input-send-event", { events });
+  try {
+    await qmpExecute(nameOrUuid, "input-send-event", { events });
+  } catch (error) {
+    invalidateQmpProbe(nameOrUuid);
+    throw error;
+  }
 }
