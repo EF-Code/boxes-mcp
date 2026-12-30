@@ -54,4 +54,5 @@ describe("keyboard validation and virsh adapter", () => {
     await expect(sendKeyboard({ nameOrUuid: "vm", keys: ["ENTER"] }))
       .rejects.toMatchObject({ code: "BACKEND_UNAVAILABLE" });
   });
+  it("rejects duplicate physical key aliases", () => { expect(() => parseKeyboardRequest({ nameOrUuid: "vm", keys: ["ESC", "ESCAPE"] })).toThrow(/duplicates/); });
 });

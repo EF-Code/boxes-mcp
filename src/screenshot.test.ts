@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile, symlink, chmod } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -159,4 +159,41 @@ describe("screenshot adapter", () => {
     expect(() => parseScreenshotRequest({ nameOrUuid: "vm", backend: "spice" })).toThrow();
     expect(() => parseScreenshotRequest({ nameOrUuid: "vm", screen: 17 })).toThrow();
   });
+  it("rejects a symlink output before reading any outside fixture", async () => {
+    const base = await mkdtemp(join("/tmp", "boxes-mcp-test-"));
+    const outside = await mkdtemp(join("/tmp", "boxes-mcp-test-outside-"));
+    try {
+      process.env.BOXES_ARTIFACT_DIR = base;
+      const secret = join(outside, "dummy.txt");
+      await writeFile(secret, "dummy outside file");
+      vi.mocked(exec.sh).mockImplementation(async (_cmd, args) => {
+        if (args.includes("screenshot")) await symlink(secret, args[args.indexOf("--file") + 1]);
+        return { stdout: "", stderr: "" };
+      });
+      await expect(captureScreenshot({ nameOrUuid: "symlink-vm" })).rejects.toMatchObject({ code: "BACKEND_UNAVAILABLE" });
+      expect(await listArtifactEntriesForTest(base)).toEqual([]);
+    } finally { await rm(base, { recursive: true, force: true }); await rm(outside, { recursive: true, force: true }); }
+  });
+
+  it("rejects an insecure artifact parent and oversized decoded pixel dimensions", async () => {
+    const base = await mkdtemp(join("/tmp", "boxes-mcp-test-"));
+    try {
+      process.env.BOXES_ARTIFACT_DIR = base;
+      await chmod(base, 0o777);
+      await expect(captureScreenshot({ nameOrUuid: "artifact-dir-vm" })).rejects.toMatchObject({ code: "BACKEND_UNAVAILABLE" });
+      await chmod(base, 0o700);
+      const png = Buffer.alloc(24);
+      Buffer.from([137,80,78,71,13,10,26,10]).copy(png);
+      png.writeUInt32BE(65535,16); png.writeUInt32BE(65535,20);
+      vi.mocked(exec.sh).mockImplementation(async (_cmd, args) => {
+        if (args.includes("screenshot")) await writeFile(args[args.indexOf("--file")+1], png);
+        return { stdout: "", stderr: "" };
+      });
+      await expect(captureScreenshot({ nameOrUuid: "pixel-limit-vm" })).rejects.toMatchObject({ code: "ARTIFACT_TOO_LARGE" });
+      expect(await listArtifactEntriesForTest(base)).toEqual([]);
+      const jpeg = Buffer.from([0xff,0xd8,0xff,0xc0,0,8,8,0,2,0,3,1,0xff,0xd9]);
+      expect(imageTypeForTest(jpeg)).toEqual({ mimeType: "image/jpeg", width: 3, height: 2 });
+    } finally { await rm(base, { recursive: true, force: true }); }
+  });
+
 });

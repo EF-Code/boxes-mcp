@@ -1,6 +1,6 @@
 {
   "name": "boxes-mcp",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "type": "module",
   "description": "A local MCP server for safe, observable GNOME Boxes and libvirt VM operation",
   "license": "MIT",
@@ -25,7 +25,8 @@
     "!native/boxes-spice-helper",
     "systemd",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "CHANGELOG.md"
   ],
   "scripts": {
     "build": "tsc -p .",
@@ -41,10 +42,13 @@
     "test:spice-helper": "npm run build:spice-helper && vitest run src/native-helper.test.ts",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
-    "verify": "npm test && npm run build && npm pack --dry-run"
+    "verify": "npm run build && npm test && npm run test:protocol && npm pack --dry-run",
+    "test:protocol": "node scripts/protocol-smoke.mjs",
+    "prepack": "npm run build"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.30.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "ajv": "^8.21.0",
     "pngjs": "^7.0.0"
   },
   "devDependencies": {

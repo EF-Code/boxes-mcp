@@ -1,3 +1,7 @@
+import Ajv from "ajv";
+import { asRecord, requireNameOrUuid, requireCliIdentifier } from "./validation.js";
+import { resolveStableDomain, withDomainIdentity } from "./virsh.js";
+import { parseDisplayEndpoint } from "./display.js";
 import {
   listDomains,
   domainInfo,
@@ -25,6 +29,7 @@ export interface ToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  annotations?: { title?: string; readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean };
 }
 
 export type ToolContent =
@@ -34,9 +39,10 @@ export type ToolContent =
 export interface ToolResult {
   content: ToolContent[];
   isError?: boolean;
+  structuredContent?: Record<string, unknown>;
 }
 
-const domainProperty = { type: "string", description: "Domain name or UUID" };
+const domainProperty = { type: "string", minLength: 1, maxLength: 1024, description: "Domain name or UUID" };
 
 export const TOOL_DEFINITIONS: ToolDefinition[] = [
   {
@@ -99,8 +105,8 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
       type: "object",
       properties: {
         nameOrUuid: domainProperty,
-        snapshot: { type: "string", description: "Snapshot name" },
-        description: { type: "string", description: "Snapshot description" }
+        snapshot: { type: "string", minLength: 1, maxLength: 1024, description: "Snapshot name" },
+        description: { type: "string", maxLength: 4096, description: "Snapshot description" }
       },
       required: ["nameOrUuid", "snapshot"]
     }
@@ -110,7 +116,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     description: "Revert a domain to a snapshot",
     inputSchema: {
       type: "object",
-      properties: { nameOrUuid: domainProperty, snapshot: { type: "string", description: "Snapshot name" } },
+      properties: { nameOrUuid: domainProperty, snapshot: { type: "string", minLength: 1, maxLength: 1024, description: "Snapshot name" } },
       required: ["nameOrUuid", "snapshot"]
     }
   },
@@ -119,7 +125,7 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     description: "Delete a snapshot",
     inputSchema: {
       type: "object",
-      properties: { nameOrUuid: domainProperty, snapshot: { type: "string", description: "Snapshot name" } },
+      properties: { nameOrUuid: domainProperty, snapshot: { type: "string", minLength: 1, maxLength: 1024, description: "Snapshot name" } },
       required: ["nameOrUuid", "snapshot"]
     }
   },
@@ -232,73 +238,144 @@ export const TOOL_DEFINITIONS: ToolDefinition[] = [
     }
   }
 ];
+// The low-level MCP SDK advertises schemas but does not validate tool-specific
+// inputs. Compile the same schemas used for discovery; never coerce flags.
+const ajv = new Ajv({ strict: false, coerceTypes: false, useDefaults: false, removeAdditional: false, ownProperties: true });
+const readOnlyTools = new Set(["boxes.list", "boxes.info", "boxes.snapshots.list", "boxes.display", "boxes.capabilities", "boxes.screenshot"]);
+const additiveTools = new Set(["boxes.start", "boxes.resume", "boxes.snapshots.create"]);
+const validators = new Map(TOOL_DEFINITIONS.map(tool => {
+  const readOnly = readOnlyTools.has(tool.name);
+  tool.annotations = {
+    readOnlyHint: readOnly,
+    destructiveHint: !readOnly && !additiveTools.has(tool.name),
+    idempotentHint: readOnly,
+    // LIBVIRT_URI may point to a remote connection and guest interactions
+    // can affect external systems. Hints are not authorization controls.
+    openWorldHint: true
+  };
+  tool.inputSchema.additionalProperties = false;
+  return [tool.name, ajv.compile(tool.inputSchema)] as const;
+}));
 
-function textResult(value: unknown): ToolResult {
-  return { content: [{ type: "text", text: JSON.stringify(value, null, 2) }] };
+function readOnlyMode(): boolean {
+  const raw = process.env.BOXES_READ_ONLY;
+  if (raw === undefined) return false;
+  // Fail closed on unknown spellings instead of accidentally granting writes.
+  return !["0", "false", "no"].includes(raw.trim().toLowerCase());
+}
+
+function allowedDomains(): Set<string> | undefined {
+  const raw = process.env.BOXES_ALLOWED_DOMAINS;
+  if (raw === undefined) return undefined;
+  const values = raw.split(",").map(value => value.trim().toLowerCase()).filter(Boolean);
+  if (values.some(value => !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value))) {
+    throw new BoxesError("ACCESS_DENIED", "BOXES_ALLOWED_DOMAINS must contain canonical domain UUIDs");
+  }
+  return new Set(values);
+}
+
+export function availableTools(): ToolDefinition[] {
+  return TOOL_DEFINITIONS.filter(tool => !readOnlyMode() || readOnlyTools.has(tool.name));
+}
+
+function validateToolInput(name: string, input: unknown): Record<string, unknown> {
+  const validate = validators.get(name);
+  if (!validate) throw new BoxesError("INVALID_ARGUMENT", `Unknown tool: ${name}`);
+  const record = asRecord(input === undefined && name === "boxes.list" ? {} : input);
+  if (!validate(record)) throw new BoxesError("INVALID_ARGUMENT", "Arguments do not match the tool's input schema");
+  if (name !== "boxes.list") requireNameOrUuid(record);
+  if (name.startsWith("boxes.snapshots.") && name !== "boxes.snapshots.list") requireCliIdentifier(record.snapshot, "snapshot");
+  if (typeof record.description === "string" && record.description.includes("\0")) {
+    throw new BoxesError("INVALID_ARGUMENT", "description must not contain NUL");
+  }
+  return record;
+}
+
+function textResult(value: unknown, arrayKey = "items"): ToolResult {
+  const structuredContent = Array.isArray(value) ? { [arrayKey]: value }
+    : value !== null && typeof value === "object" ? value as Record<string, unknown> : { value };
+  return { content: [{ type: "text", text: JSON.stringify(value, null, 2) }], structuredContent };
 }
 
 function errorResult(error: unknown): ToolResult {
   const code = errorCode(error);
-  const message = errorMessage(error);
+  const message = error instanceof BoxesError ? errorMessage(error) : "The backend operation failed";
   return {
-    content: [{ type: "text", text: error instanceof BoxesError ? `Error [${code}]: ${message}` : `Error: ${message}` }],
+    content: [{ type: "text", text: `Error [${code}]: ${message}` }],
     isError: true
   };
 }
 
 export async function handleTool(name: string, args: unknown): Promise<ToolResult> {
   try {
-    switch (name) {
-      case "boxes.list": return textResult(await listDomains());
-      case "boxes.info": return textResult(await domainInfo((args as { nameOrUuid: string }).nameOrUuid));
-      case "boxes.start": return textResult(await startDomain((args as { nameOrUuid: string }).nameOrUuid));
-      case "boxes.shutdown": {
-        const request = args as { nameOrUuid: string; force?: boolean };
-        return textResult(await shutdownDomain(request.nameOrUuid, request.force ?? false));
+    const parsed = validateToolInput(name, args);
+    if (readOnlyMode() && !readOnlyTools.has(name)) throw new BoxesError("ACCESS_DENIED", "The server is configured for read-only operation");
+    const allowed = allowedDomains();
+    const identity = name === "boxes.list" ? undefined : await resolveStableDomain(parsed.nameOrUuid as string);
+    if (identity && allowed && !allowed.has(identity.uuid)) throw new BoxesError("ACCESS_DENIED", "The requested domain is not permitted");
+    args = identity ? { ...parsed, nameOrUuid: identity.uuid } : parsed;
+    const invoke = async (): Promise<ToolResult> => {
+      switch (name) {
+        case "boxes.list": {
+          const domains = await listDomains();
+          return textResult(allowed ? domains.filter(domain => allowed.has(domain.uuid.toLowerCase())) : domains, "domains");
+        }
+        case "boxes.info": return textResult(await domainInfo((args as { nameOrUuid: string }).nameOrUuid));
+        case "boxes.start": return textResult(await startDomain((args as { nameOrUuid: string }).nameOrUuid));
+        case "boxes.shutdown": {
+          const request = args as { nameOrUuid: string; force?: boolean };
+          return textResult(await shutdownDomain(request.nameOrUuid, request.force ?? false));
+        }
+        case "boxes.reboot": return textResult(await rebootDomain((args as { nameOrUuid: string }).nameOrUuid));
+        case "boxes.suspend": return textResult(await suspendDomain((args as { nameOrUuid: string }).nameOrUuid));
+        case "boxes.resume": return textResult(await resumeDomain((args as { nameOrUuid: string }).nameOrUuid));
+        case "boxes.undefine": {
+          const request = args as { nameOrUuid: string; keepStorage?: boolean };
+          return textResult(await undefineDomain(request.nameOrUuid, request.keepStorage ?? true));
+        }
+        case "boxes.snapshots.list": return textResult(await listSnapshots((args as { nameOrUuid: string }).nameOrUuid), "snapshots");
+        case "boxes.snapshots.create": {
+          const request = args as { nameOrUuid: string; snapshot: string; description?: string };
+          return textResult(await createSnapshot(request.nameOrUuid, request.snapshot, request.description));
+        }
+        case "boxes.snapshots.revert": {
+          const request = args as { nameOrUuid: string; snapshot: string };
+          return textResult(await revertSnapshot(request.nameOrUuid, request.snapshot));
+        }
+        case "boxes.snapshots.delete": {
+          const request = args as { nameOrUuid: string; snapshot: string };
+          return textResult(await deleteSnapshot(request.nameOrUuid, request.snapshot));
+        }
+        case "boxes.display": {
+          const result = await displayAddress((args as { nameOrUuid: string }).nameOrUuid);
+          return textResult({ display: parseDisplayEndpoint(result.display).display });
+        }
+        case "boxes.capabilities": {
+          const request = args as { nameOrUuid: string; probeQmp?: boolean; probeSpice?: boolean };
+          return textResult(await discoverCapabilities(request.nameOrUuid, {
+            probeQmp: request.probeQmp ?? false,
+            probeSpice: request.probeSpice ?? false
+          }));
+        }
+        case "boxes.screenshot": {
+          const result = await captureScreenshot(args);
+          const { data, ...metadata } = result;
+          return {
+            content: [
+              { type: "image", data, mimeType: result.mimeType },
+              { type: "text", text: JSON.stringify(metadata, null, 2) }
+            ],
+            structuredContent: metadata
+          };
+        }
+        case "boxes.keyboard": return textResult(await sendKeyboard(args));
+        case "boxes.mouse": return textResult(await sendMouse(args));
+        case "boxes.clipboard": return textResult(await clipboardOperation(args));
+        case "boxes.drag_drop": return textResult(await dragDropOperation(args));
+        default: throw new BoxesError("INVALID_ARGUMENT", `Unknown tool: ${name}`);
       }
-      case "boxes.reboot": return textResult(await rebootDomain((args as { nameOrUuid: string }).nameOrUuid));
-      case "boxes.suspend": return textResult(await suspendDomain((args as { nameOrUuid: string }).nameOrUuid));
-      case "boxes.resume": return textResult(await resumeDomain((args as { nameOrUuid: string }).nameOrUuid));
-      case "boxes.undefine": {
-        const request = args as { nameOrUuid: string; keepStorage?: boolean };
-        return textResult(await undefineDomain(request.nameOrUuid, request.keepStorage ?? true));
-      }
-      case "boxes.snapshots.list": return textResult(await listSnapshots((args as { nameOrUuid: string }).nameOrUuid));
-      case "boxes.snapshots.create": {
-        const request = args as { nameOrUuid: string; snapshot: string; description?: string };
-        return textResult(await createSnapshot(request.nameOrUuid, request.snapshot, request.description));
-      }
-      case "boxes.snapshots.revert": {
-        const request = args as { nameOrUuid: string; snapshot: string };
-        return textResult(await revertSnapshot(request.nameOrUuid, request.snapshot));
-      }
-      case "boxes.snapshots.delete": {
-        const request = args as { nameOrUuid: string; snapshot: string };
-        return textResult(await deleteSnapshot(request.nameOrUuid, request.snapshot));
-      }
-      case "boxes.display": return textResult(await displayAddress((args as { nameOrUuid: string }).nameOrUuid));
-      case "boxes.capabilities": {
-        const request = args as { nameOrUuid: string; probeQmp?: boolean; probeSpice?: boolean };
-        return textResult(await discoverCapabilities(request.nameOrUuid, {
-          probeQmp: request.probeQmp ?? false,
-          probeSpice: request.probeSpice ?? false
-        }));
-      }
-      case "boxes.screenshot": {
-        const result = await captureScreenshot(args);
-        return {
-          content: [
-            { type: "image", data: result.data, mimeType: result.mimeType },
-            { type: "text", text: JSON.stringify({ ...result, data: undefined }, null, 2) }
-          ]
-        };
-      }
-      case "boxes.keyboard": return textResult(await sendKeyboard(args));
-      case "boxes.mouse": return textResult(await sendMouse(args));
-      case "boxes.clipboard": return textResult(await clipboardOperation(args));
-      case "boxes.drag_drop": return textResult(await dragDropOperation(args));
-      default: throw new BoxesError("INVALID_ARGUMENT", `Unknown tool: ${name}`);
-    }
+    };
+    return identity ? await withDomainIdentity(identity, invoke) : await invoke();
   } catch (error) {
     return errorResult(error);
   }

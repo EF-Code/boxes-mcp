@@ -61,4 +61,9 @@ describe("clipboard contract", () => {
     expect(() => clipboardResultForTest({ backend: "spice", completed: false }, "write", 8)).toThrow(/confirm/);
     expect(() => clipboardResultForTest({ text: "hé", bytes: 2 }, "read", 8)).toThrow(/invalid/);
   });
+  it("supports empty text to clear the clipboard and rejects embedded NUL", () => {
+    expect(parseClipboardRequest({ nameOrUuid: "vm", operation: "write", text: "" })).toMatchObject({ text: "" });
+    expect(() => parseClipboardRequest({ nameOrUuid: "vm", operation: "write", text: "hidden\0suffix" })).toThrow(/NUL/);
+  });
+
 });

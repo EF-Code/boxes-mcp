@@ -1,7 +1,7 @@
 import { BoxesError } from "./errors.js";
 import { displayEndpoint } from "./display.js";
 import { callSpiceHelper } from "./spice.js";
-import { asRecord, enumValue, requireNameOrUuid, requireString, parseEnvironmentInteger } from "./validation.js";
+import { asRecord, enumValue, requireNameOrUuid, parseEnvironmentInteger } from "./validation.js";
 import { requireRunningDomain } from "./libvirt.js";
 
 export interface ClipboardRequest {
@@ -110,7 +110,10 @@ export function parseClipboardRequest(value: unknown): ClipboardRequest {
   const args = asRecord(value);
   const operation = enumValue(args.operation, "operation", ["read", "write"] as const);
   const selection = enumValue(args.selection, "selection", ["clipboard"] as const, "INVALID_ARGUMENT", "clipboard");
-  const text = operation === "write" ? requireString(args.text, "text") : undefined;
+  if (operation === "write" && (typeof args.text !== "string" || args.text.includes("\0"))) {
+    throw new BoxesError("INVALID_ARGUMENT", "Clipboard writes require a string without NUL characters");
+  }
+  const text = operation === "write" ? args.text as string : undefined;
   if (text !== undefined) {
     const maximum = parseEnvironmentInteger("BOXES_MAX_CLIPBOARD_BYTES", 1_048_576, 1, 100 * 1024 * 1024);
     if (Buffer.byteLength(text, "utf8") > maximum) {

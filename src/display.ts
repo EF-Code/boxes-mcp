@@ -87,6 +87,7 @@ export function parseDisplayEndpoint(display: string): DisplayEndpoint {
     const normalizedProtocol: DisplayProtocol = protocol === "spice" || protocol === "vnc"
       ? protocol
       : "unknown";
+    if (normalizedProtocol === "unknown") throw new BoxesError("UNSUPPORTED_DISPLAY", "Display protocol is not supported");
     if (uri.username || uri.password || uri.hash) {
       throw new BoxesError("UNSUPPORTED_DISPLAY", "Display endpoints must not contain credentials or fragments");
     }
@@ -97,6 +98,10 @@ export function parseDisplayEndpoint(display: string): DisplayEndpoint {
     const port = uri.port ? Number(uri.port) : undefined;
     const tlsPortValue = uri.searchParams.get("tls-port");
     const tlsPort = tlsPortValue && /^\d+$/.test(tlsPortValue) ? Number(tlsPortValue) : undefined;
+    if (uri.searchParams.has("tls-port") && (uri.searchParams.getAll("tls-port").length !== 1
+      || tlsPort === undefined || tlsPort < 1 || tlsPort > 65535)) {
+      throw new BoxesError("UNSUPPORTED_DISPLAY", "Display endpoint contains an invalid TLS port");
+    }
     const normalizedPath = uri.pathname && uri.pathname !== "/" ? uri.pathname : undefined;
     return {
       display: trimmed,

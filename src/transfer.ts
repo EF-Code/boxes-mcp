@@ -1,6 +1,7 @@
-import { access, lstat, realpath, stat } from "node:fs/promises";
+import { access, lstat, realpath, stat, open, mkdtemp, rm } from "node:fs/promises";
 import { constants } from "node:fs";
-import { basename, isAbsolute, relative, resolve, sep } from "node:path";
+import { basename, isAbsolute, relative, resolve, sep, join } from "node:path";
+import { tmpdir } from "node:os";
 import { BoxesError } from "./errors.js";
 import { asRecord, parseEnvironmentInteger, requireNameOrUuid, requireString } from "./validation.js";
 import { displayEndpoint } from "./display.js";
@@ -63,6 +64,72 @@ export async function validateTransferSource(value: unknown): Promise<TransferSo
   return { sourcePath: candidate, basename: basename(candidate), bytes: info.size };
 }
 
+/**
+ * Confine and snapshot the OPEN file, not a path that can be swapped after
+ * checking it. The helper only receives a private immutable-to-other-users
+ * staging path, retaining the original basename for the guest.
+ */
+const MAX_ACTIVE_TRANSFERS = 4;
+let activeTransfers = 0;
+
+export async function withStagedTransfer<T>(
+  requested: unknown,
+  use: (source: TransferSource, stagedPath: string) => Promise<T>
+): Promise<T> {
+  const source = await validateTransferSource(requested);
+  const root = await realpath(resolve(process.env.BOXES_TRANSFER_ROOT!));
+  const maximum = parseEnvironmentInteger("BOXES_MAX_TRANSFER_BYTES", 100 * 1024 * 1024, 1, 10 * 1024 * 1024 * 1024);
+  if (activeTransfers >= MAX_ACTIVE_TRANSFERS) throw new BoxesError("BACKEND_UNAVAILABLE", "Too many active file transfers");
+  activeTransfers++;
+  let stage: string | undefined;
+  let input: Awaited<ReturnType<typeof open>> | undefined;
+  let output: Awaited<ReturnType<typeof open>> | undefined;
+  let staged = false;
+  try {
+    stage = await mkdtemp(join(tmpdir(), "boxes-mcp-transfer-"));
+    input = await open(source.sourcePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const openedPath = await realpath(`/proc/self/fd/${input.fd}`);
+    const rel = relative(root, openedPath);
+    if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+      throw new BoxesError("TRANSFER_PATH_DENIED", "Opened file is outside BOXES_TRANSFER_ROOT");
+    }
+    const initial = await input.stat();
+    if (!initial.isFile()) throw new BoxesError("TRANSFER_PATH_DENIED", "Only regular files can be transferred");
+    if (initial.size > maximum) throw new BoxesError("TRANSFER_TOO_LARGE", `Transfer exceeds ${maximum} bytes`);
+    const stagedPath = join(stage, source.basename);
+    output = await open(stagedPath, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+    const buffer = Buffer.allocUnsafe(256 * 1024);
+    let position = 0;
+    while (position < initial.size) {
+      const read = await input.read(buffer, 0, Math.min(buffer.length, initial.size - position), position);
+      if (!read.bytesRead) throw new BoxesError("TRANSFER_PATH_DENIED", "Transfer source changed during staging");
+      let written = 0;
+      while (written < read.bytesRead) {
+        const result = await output.write(buffer, written, read.bytesRead - written);
+        if (!result.bytesWritten) throw new BoxesError("TRANSFER_PATH_DENIED", "Unable to stage transfer source");
+        written += result.bytesWritten;
+      }
+      position += read.bytesRead;
+    }
+    const final = await input.stat();
+    if (final.size !== initial.size || final.mtimeMs !== initial.mtimeMs || final.ctimeMs !== initial.ctimeMs) {
+      throw new BoxesError("TRANSFER_PATH_DENIED", "Transfer source changed during staging");
+    }
+    await output.close(); output = undefined;
+    await input.close(); input = undefined;
+    staged = true;
+    return await use({ ...source, bytes: initial.size }, stagedPath);
+  } catch (error) {
+    if (staged || error instanceof BoxesError) throw error;
+    throw new BoxesError("TRANSFER_PATH_DENIED", "Unable to safely stage the transfer source", { cause: error });
+  } finally {
+    await output?.close().catch(() => undefined);
+    await input?.close().catch(() => undefined);
+    try { if (stage) await rm(stage, { recursive: true, force: true }); }
+    finally { activeTransfers--; }
+  }
+}
+
 export function parseTransferRequest(value: unknown): TransferRequest {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     throw new BoxesError("INVALID_ARGUMENT", "Transfer arguments must be an object");
@@ -100,14 +167,15 @@ export function transferResultForTest(value: unknown, expectedBytes: number): Tr
 export async function transferFile(value: unknown): Promise<TransferResult & { source: TransferSource; backend: "spice" }> {
   const request = parseTransferRequest(value);
   await requireRunningDomain(request.nameOrUuid);
-  const source = await validateTransferSource(request.sourcePath);
   const endpoint = await displayEndpoint(request.nameOrUuid);
   if (endpoint.protocol !== "spice") throw new BoxesError("UNSUPPORTED_DISPLAY", "File transfer requires a SPICE display");
-  const result = await callSpiceHelper({
-    operation: "file.transfer",
-    domain: request.nameOrUuid,
-    display: endpoint,
-    arguments: { sourcePath: source.sourcePath, maxBytes: source.bytes, timeoutMs: request.timeoutMs }
+  return await withStagedTransfer(request.sourcePath, async (source, stagedPath) => {
+    const result = await callSpiceHelper({
+      operation: "file.transfer",
+      domain: request.nameOrUuid,
+      display: endpoint,
+      arguments: { sourcePath: stagedPath, maxBytes: source.bytes, timeoutMs: request.timeoutMs }
+    });
+    return { ...validateTransferResult(result, source.bytes), source, backend: "spice" };
   });
-  return { ...validateTransferResult(result, source.bytes), source, backend: "spice" };
 }

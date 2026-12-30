@@ -226,4 +226,34 @@ printf '{"version":1,"id":"%s","event":"progress","progress":{"bytes":2,"totalBy
     expect(() => parseSpiceMouseResult({ backend: "spice", completed: true, display: 0, width: 0, height: 768 }))
       .toThrow(/mouse/);
   });
+  it("rejects a syntactically valid non-object helper frame rather than crashing the server", async () => {
+    tempDirectory = await mkdtemp(join("/tmp", "boxes-mcp-spice-test-"));
+    const helper = join(tempDirectory, "null.sh");
+    await writeFile(helper, "#!/bin/sh\nIFS= read -r request\nprintf 'null\\n'\n");
+    await chmod(helper, 0o700);
+    process.env.BOXES_SPICE_HELPER = helper;
+    await expect(callSpiceHelper({
+      operation: "status", domain: "vm",
+      display: { display: "spice://127.0.0.1:5900", protocol: "spice" },
+      arguments: {}
+    })).rejects.toMatchObject({ code: "SPICE_UNAVAILABLE" });
+  });
+
+  it("does not spawn a helper for a pre-cancelled request", async () => {
+    tempDirectory = await mkdtemp(join("/tmp", "boxes-mcp-spice-test-"));
+    const helper = join(tempDirectory, "marker.sh");
+    const marker = join(tempDirectory, "spawned");
+    await writeFile(helper, `#!/bin/sh\n touch "$BOXES_TEST_MARKER"\n`);
+    await chmod(helper, 0o700);
+    process.env.BOXES_SPICE_HELPER = helper;
+    process.env.BOXES_TEST_MARKER = marker;
+    const controller = new AbortController();
+    controller.abort();
+    await expect(callSpiceHelper({
+      operation: "status", domain: "vm",
+      display: { display: "spice://127.0.0.1:5900", protocol: "spice" }, arguments: {}
+    }, { signal: controller.signal })).rejects.toMatchObject({ code: "OPERATION_CANCELLED" });
+    await expect(access(marker)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
 });

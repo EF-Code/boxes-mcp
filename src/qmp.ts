@@ -31,7 +31,16 @@ function parseResponse(stdout: string): QmpResponse {
   const trimmed = stdout.trim();
   if (!trimmed) throw new BoxesError("QMP_UNAVAILABLE", "QMP returned no response");
   try {
-    return JSON.parse(trimmed) as QmpResponse;
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)
+      || (Object.hasOwn(parsed, "return") === Object.hasOwn(parsed, "error"))) {
+      throw new Error("invalid QMP response envelope");
+    }
+    const response = parsed as QmpResponse;
+    if (Object.hasOwn(response, "error") && (!response.error || typeof response.error !== "object" || Array.isArray(response.error))) {
+      throw new Error("invalid QMP error envelope");
+    }
+    return response;
   } catch (error) {
     throw new BoxesError("QMP_UNAVAILABLE", "QMP returned invalid JSON", { cause: error });
   }
@@ -43,6 +52,16 @@ export async function qmpExecute(
   argumentsValue: Record<string, unknown> = {}
 ): Promise<unknown> {
   const validatedName = requireNameOrUuid({ nameOrUuid });
+  if (!["query-commands", "query-mice", "input-send-event"].includes(execute)) {
+    throw new BoxesError("INVALID_ARGUMENT", "QMP command is not allowlisted");
+  }
+  if (execute === "input-send-event") {
+    if (Object.keys(argumentsValue).some(key => key !== "events")) throw new BoxesError("INVALID_ARGUMENT", "Unexpected QMP input argument");
+    validateQmpEvents(argumentsValue.events);
+  } else if (Object.keys(argumentsValue).length !== 0) {
+    throw new BoxesError("INVALID_ARGUMENT", "QMP query does not accept arguments");
+  }
+
   const request = JSON.stringify({ execute, arguments: argumentsValue });
   let stdout: string;
   try {
@@ -59,7 +78,9 @@ export async function qmpExecute(
 
   const response = parseResponse(stdout);
   if (response.error) {
-    const description = response.error.desc || "QMP command failed";
+    const description = typeof response.error.desc === "string"
+      ? response.error.desc.replace(/[\u0000-\u001f\u007f]/g, " ").slice(0, 512) || "QMP command failed"
+      : "QMP command failed";
     const code = response.error.class === "CommandNotFound"
       ? "QMP_COMMAND_UNSUPPORTED"
       : "QMP_UNAVAILABLE";
@@ -138,6 +159,25 @@ export function pixelCoordinate(value: number, size: number, maximum = 0x7fff): 
 
 export function qmpButton(button: QmpButton): QmpButton {
   return button;
+}
+
+function validateQmpEvents(value: unknown): asserts value is QmpInputEvent[] {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 64) {
+    throw new BoxesError("INVALID_ARGUMENT", "QMP input event batches must contain between 1 and 64 events");
+  }
+  for (const event of value) {
+    if (!event || typeof event !== "object" || Object.keys(event).some(k => k !== "type" && k !== "data")
+      || !event.data || typeof event.data !== "object" || Array.isArray(event.data)) {
+      throw new BoxesError("INVALID_ARGUMENT", "Invalid QMP input event");
+    }
+    const data = event.data;
+    if (event.type === "abs" && Object.keys(data).every(k => k === "axis" || k === "value")
+      && ["x", "y"].includes(data.axis) && Number.isInteger(data.value) && data.value >= 0 && data.value <= 0x7fff) continue;
+    if (event.type === "btn" && Object.keys(data).every(k => k === "button" || k === "down")
+      && ["left", "middle", "right", "wheel-up", "wheel-down", "wheel-left", "wheel-right"].includes(data.button)
+      && typeof data.down === "boolean") continue;
+    throw new BoxesError("INVALID_ARGUMENT", "Invalid QMP input event");
+  }
 }
 
 export async function sendQmpInput(nameOrUuid: string, events: QmpInputEvent[]): Promise<void> {

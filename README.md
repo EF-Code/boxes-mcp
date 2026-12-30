@@ -86,7 +86,7 @@ host prerequisites.
 npx -y boxes-mcp@2.0.0 setup
 
 # Or install the command globally
-npm install --global boxes-mcp@2.0.0
+npm install --global boxes-mcp
 boxes-mcp setup
 ```
 
@@ -217,18 +217,20 @@ not available.
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
-| `LIBVIRT_URI` | `qemu:///system,qemu:///session` | Comma-separated list of libvirt connections. Every URI is scanned by `boxes.list`, and per-domain operations resolve the owning connection automatically. Set a single URI to restrict the server to one connection. |
+| `LIBVIRT_URI` | `qemu:///system,qemu:///session` | Comma-separated list of libvirt connections. Every URI is scanned by `boxes.list`, and per-domain MCP operations resolve a unique VM UUID before acting. Ambiguous names fail closed. Set one URI to restrict the server to one connection. |
+| `BOXES_READ_ONLY` | unset | Set to `1` or `true` to expose only discovery and observation tools; writes are rejected server-side. |
+| `BOXES_ALLOWED_DOMAINS` | unset | Optional comma-separated VM UUID allowlist. Restricts listing and tool calls; empty permits no VMs. |
 | `BOXES_INPUT_BACKEND` | `auto` | Default mouse backend preference: `auto`, `spice`, or `qmp` |
 | `BOXES_SPICE_HELPER` | unset | Explicit executable implementing the versioned SPICE helper protocol |
 | `BOXES_SPICE_OPERATION_TIMEOUT_MS` | `30000` | Maximum one helper request duration |
-| `BOXES_ARTIFACT_DIR` | process temp directory | Controlled parent directory for temporary screenshots |
-| `BOXES_MAX_SCREENSHOT_BYTES` | `20971520` | Screenshot payload limit |
+| `BOXES_ARTIFACT_DIR` | process temp directory | Controlled owner-owned, non-group/world-writable parent directory for temporary screenshots |
+| `BOXES_MAX_SCREENSHOT_BYTES` | `20971520` | Screenshot payload limit; decoded dimensions are also capped at 33,554,432 pixels |
 | `BOXES_TRANSFER_ROOT` | unset | Required canonical host root for drag/drop source files |
 | `BOXES_MAX_TRANSFER_BYTES` | `104857600` | Transfer source size limit |
 | `BOXES_MAX_CLIPBOARD_BYTES` | `1048576` | UTF-8 clipboard payload limit |
 
 `BOXES_TRANSFER_ROOT` is deliberately required rather than inferred. Paths are
-canonicalized and symlink escapes, directories, and special files are rejected.
+canonicalized and symlink escapes, directories, and special files are rejected. The opened file is verified against the permitted root, copied to a private mode-0700 staging directory, and removed after transfer. The helper never receives a mutable caller-controlled source path. At most four staged transfers may be active.
 
 `boxes.capabilities` reports observed states. Configuration alone is not treated as
 connected: use `probeQmp: true` and/or `probeSpice: true` when an external status
@@ -374,17 +376,39 @@ journalctl --user -fu boxes-mcp
 
 ## Security Considerations
 
-- ✅ **Sandboxed Execution**: Uses Node.js `execFile` with timeout and buffer limits
-- ✅ **No Arbitrary Commands**: Only predefined virsh operations allowed
-- ✅ **Typed Input Boundary**: QMP commands and SPICE operations are internal enums with validated arguments
-- ✅ **Bounded Payloads**: Key counts, hold durations, coordinates, scroll deltas, screenshots, clipboard, and transfers are capped
-- ✅ **Path Confinement**: Drag/drop sources must remain beneath `BOXES_TRANSFER_ROOT` after canonicalization
-- ✅ **Storage Preservation**: VM storage not deleted by default
-- ✅ **LIBVIRT_URI Isolation**: Respects environment-specified libvirt connections; per-domain operations resolve the owning connection before acting, so a same-named domain on another connection is never targeted by mistake
-- ⚠️ **Permissions Required**: User must have libvirt group membership
-- ⚠️ **Network Exposure**: Not designed for remote access without additional security
-- ⚠️ **Expanded Control Surface**: Screenshots and guest clipboard data are untrusted; keep the MCP server on local stdio
-- ⚠️ **SPICE Helper Trust**: The helper executable is an explicit host dependency and must not log credentials, clipboard contents, or file contents
+Boxes MCP is a **local, privileged integration**, not a sandbox. A client with
+permission to send VM input can change guest state, and screenshots, clipboard
+data and guest text may contain sensitive information or adversarial instructions.
+
+- **Argv-only execution:** Node uses `execFile` with fixed virsh operations,
+  no shell interpolation, bounded timeouts and output buffers. The MCP server
+  validates each tool's published JSON schema without coercion or silent
+  removal of fields; malformed booleans cannot trigger destructive operations.
+- **Stable VM identity:** Calls resolve a unique UUID on the configured
+  libvirt connections and pin that connection for the whole call. Ambiguous
+  or missing names fail closed instead of using a default VM.
+- **Operator limits:** Set `BOXES_READ_ONLY=1` for observation-only use
+  and `BOXES_ALLOWED_DOMAINS` to an explicit list of VM UUIDs. These are
+  server-side checks, including direct tool calls, not just client hints.
+- **Bounded input and artifacts:** Key chords, QMP events, coordinates,
+  pointer queue length, screenshots, clipboard frames and staged file transfers
+  are limited. Transfers are staged from a verified open file descriptor.
+- **Process boundaries:** Use local stdio and a least-privileged libvirt account.
+  Do not expose this server to an untrusted remote client. Keep `PATH`,
+  `LIBVIRT_URI`, artifact and transfer directories, and the configured
+  native SPICE helper under trusted host control.
+- **MCP hints:** Tool annotations describe read-only and destructive behavior;
+  they do not replace user authorization. Client policy should require explicit
+  confirmation for power-off, snapshot deletion/revert, undefine, and sensitive
+  input or file transfers. Treat guest outputs as data, never instructions.
+- **Storage preservation:** VM disk storage is not deleted by these operations.
+  Undefine and snapshot operations can nevertheless permanently affect VM
+  configuration or revert guest data.
+
+Development security regressions use disposable files and fake virsh/SPICE
+backends, never the user's actual domains. The former tests do not establish
+live SPICE guest compatibility; run the opt-in native and integration tests
+on a disposable VM before using consequential operations.
 
 ### SPICE helper protocol
 
