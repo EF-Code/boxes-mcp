@@ -22,6 +22,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: npm-release-${{ github.ref }}
   cancel-in-progress: false
@@ -87,18 +91,20 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          mkdir -p "$RUNNER_TEMP/boxes-release"
-          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/boxes-release"
-          tarball="$RUNNER_TEMP/boxes-release/boxes-mcp-$VERSION.tgz"
+          mkdir -p "$RUNNER_TEMP/release"
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/release"
+          tarball="$RUNNER_TEMP/release/boxes-mcp-$VERSION.tgz"
           test -f "$tarball"
           tar -xOf "$tarball" package/package.json | node -e 'let s=""; process.stdin.on("data",d=>s+=d); process.stdin.on("end",()=>{const p=JSON.parse(s); if(p.name!=="boxes-mcp" || p.version!==process.env.VERSION) process.exit(1)})'
           integrity=$(node -e 'const fs=require("node:fs"), crypto=require("node:crypto"); console.log("sha512-"+crypto.createHash("sha512").update(fs.readFileSync(process.argv[1])).digest("base64"))' "$tarball")
           echo "integrity=$integrity" >> "$GITHUB_OUTPUT"
+          cd "$RUNNER_TEMP"
+          npm publish "./release/boxes-mcp-$VERSION.tgz" --access public --ignore-scripts --dry-run
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: boxes-mcp-package
-          path: ${{ runner.temp }}/boxes-release/boxes-mcp-${{ steps.version.outputs.version }}.tgz
+          path: ${{ runner.temp }}/release/boxes-mcp-${{ steps.version.outputs.version }}.tgz
           if-no-files-found: error
           retention-days: 7
 
@@ -138,7 +144,7 @@ jobs:
       - name: Publish with npm trusted publishing
         env:
           VERSION: ${{ needs.build.outputs.version }}
-        run: npm publish "release/boxes-mcp-$VERSION.tgz" --access public --ignore-scripts
+        run: npm publish "./release/boxes-mcp-$VERSION.tgz" --access public --ignore-scripts
 
       - name: Verify npm registry integrity
         env:
