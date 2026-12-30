@@ -28,12 +28,16 @@ export function requireString(
   return value;
 }
 
-export function requireNameOrUuid(args: Record<string, unknown>): string {
-  const nameOrUuid = requireString(args.nameOrUuid, "nameOrUuid");
-  if (nameOrUuid.startsWith("-") || /[\u0000\r\n]/.test(nameOrUuid)) {
-    throw new BoxesError("INVALID_ARGUMENT", "nameOrUuid contains an invalid argument prefix or control character");
+export function requireCliIdentifier(value: unknown, field: string): string {
+  const identifier = requireString(value, field);
+  if (identifier.length > 1024 || identifier.trimStart().startsWith("-") || /[\u0000-\u001f\u007f]/.test(identifier)) {
+    throw new BoxesError("INVALID_ARGUMENT", `${field} contains an invalid prefix, length, or control character`);
   }
-  return nameOrUuid;
+  return identifier;
+}
+
+export function requireNameOrUuid(args: Record<string, unknown>): string {
+  return requireCliIdentifier(args.nameOrUuid, "nameOrUuid");
 }
 
 export function optionalString(args: Record<string, unknown>, field: string): string | undefined {

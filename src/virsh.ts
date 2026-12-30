@@ -10,7 +10,10 @@
 // URI automatically. The default covers both the system connection
 // (virt-manager) and the user session connection (GNOME Boxes).
 
+import { AsyncLocalStorage } from "node:async_hooks";
 import { sh } from "./exec.js";
+import { requireCliIdentifier } from "./validation.js";
+import { BoxesError } from "./errors.js";
 
 export const VIRSH = "virsh";
 
@@ -19,7 +22,7 @@ function parseUris(raw: string | undefined): string[] {
     .split(",")
     .map(u => u.trim())
     .filter(Boolean);
-  return uris.length > 0 ? uris : ["qemu:///system", "qemu:///session"];
+  return uris.length > 0 ? [...new Set(uris)] : ["qemu:///system", "qemu:///session"];
 }
 
 export const URIS: string[] = parseUris(process.env.LIBVIRT_URI);
@@ -38,6 +41,11 @@ export function commonArgsFor(uri: string): string[] {
 }
 
 const domainUriCache = new Map<string, string>();
+export interface DomainIdentity { uri: string; uuid: string }
+const domainContext = new AsyncLocalStorage<DomainIdentity>();
+export function withDomainIdentity<T>(identity: DomainIdentity, operation: () => Promise<T>): Promise<T> {
+  return domainContext.run(identity, operation);
+}
 
 /**
  * Resolve which configured URI owns a domain. UUIDs are globally unique and
@@ -45,6 +53,9 @@ const domainUriCache = new Map<string, string>();
  * order is sufficient. Results are cached for the process lifetime.
  */
 export async function resolveDomainUri(nameOrUuid: string): Promise<string> {
+  requireCliIdentifier(nameOrUuid, "nameOrUuid");
+  const pinned = domainContext.getStore();
+  if (pinned?.uuid === nameOrUuid) return pinned.uri;
   const cached = domainUriCache.get(nameOrUuid);
   if (cached) return cached;
   for (const uri of URIS) {
@@ -57,6 +68,31 @@ export async function resolveDomainUri(nameOrUuid: string): Promise<string> {
     }
   }
   return DEFAULT_URI;
+}
+
+/** Resolve a user-facing MCP target to a unique stable UUID for each call.
+ * In particular, never fall back to the first URI for a missing VM, and never
+ * let an ambiguous display name choose a different VM without the caller's say.
+ */
+export async function resolveStableDomain(nameOrUuid: string): Promise<DomainIdentity> {
+  requireCliIdentifier(nameOrUuid, "nameOrUuid");
+  const matches: { uri: string; uuid: string }[] = [];
+  for (const uri of URIS) {
+    try {
+      const { stdout } = await sh(VIRSH, [...commonArgsFor(uri), "domuuid", nameOrUuid]);
+      const uuid = stdout.trim().toLowerCase();
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(uuid)) continue;
+      matches.push({ uri, uuid });
+    } catch {
+      // This URI does not currently resolve the requested identity.
+    }
+  }
+  if (matches.length === 0) throw new BoxesError("DOMAIN_NOT_FOUND", "No configured libvirt connection resolved the requested domain");
+  if (matches.length !== 1) {
+    throw new BoxesError("DOMAIN_AMBIGUOUS", "The domain matches multiple libvirt connections; use a unique UUID or restrict LIBVIRT_URI");
+  }
+  const [{ uri, uuid }] = matches;
+  return { uuid, uri };
 }
 
 export async function argsForDomain(nameOrUuid: string): Promise<string[]> {

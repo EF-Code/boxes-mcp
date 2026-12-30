@@ -239,8 +239,8 @@ static void channel_event_cb(SpiceChannel *channel, SpiceChannelEvent event, gpo
 
 static void agent_update_cb(SpiceMainChannel *channel, gpointer user_data) {
     HelperState *state = user_data;
-    state->agent_connected = spice_main_channel_agent_test_capability(channel, VD_AGENT_CAP_CLIPBOARD)
-        || !spice_main_channel_agent_test_capability(channel, VD_AGENT_CAP_FILE_XFER_DISABLED);
+    /* Missing FILE_XFER_DISABLED is not evidence of a connected agent. */
+    g_object_get(channel, "agent-connected", &state->agent_connected, NULL);
 }
 
 static void display_primary_create_cb(SpiceChannel *channel, gint format, gint width,
@@ -305,29 +305,32 @@ static void channel_new_cb(SpiceSession *session, SpiceChannel *channel, gpointe
 }
 
 static gboolean ensure_session(HelperState *state, const gchar *domain, const gchar *uri, const gchar *transport, const gchar *libvirt_uri) {
+    const gchar *configured_uri = libvirt_uri != NULL && libvirt_uri[0] != '\0' ? libvirt_uri : g_getenv("LIBVIRT_URI");
+    if (g_strcmp0(transport, "libvirt-fd") == 0) {
+        /* Never silently choose a different connection for an FD-backed VM. */
+        if (configured_uri != NULL && strchr(configured_uri, ',') != NULL) return FALSE;
+        if (configured_uri == NULL || configured_uri[0] == '\0') configured_uri = "qemu:///system";
+    }
     if (state->session != NULL && g_strcmp0(state->domain, domain) == 0 && g_strcmp0(state->uri, uri) == 0
-        && g_strcmp0(state->transport, transport) == 0 && !state->session_needs_reconnect) {
+        && g_strcmp0(state->transport, transport) == 0
+        && g_strcmp0(state->libvirt_uri, configured_uri) == 0 && !state->session_needs_reconnect) {
         return TRUE;
     }
     clear_session(state);
     state->domain = g_strdup(domain);
     state->uri = g_strdup(uri);
     state->transport = g_strdup(transport);
+    state->libvirt_uri = g_strdup(configured_uri);
     state->session = spice_session_new();
     if (g_strcmp0(transport, "libvirt-fd") == 0) {
-        const gchar *configured_uri = libvirt_uri != NULL && libvirt_uri[0] != '\0' ? libvirt_uri : g_getenv("LIBVIRT_URI");
-        /* A comma-separated LIBVIRT_URI list is an MCP-server-side routing hint,
-         * not a valid single libvirt connection string. */
-        if (configured_uri != NULL && strchr(configured_uri, ',') != NULL) {
-            configured_uri = "qemu:///system";
-        }
-        state->libvirt_uri = g_strdup(configured_uri != NULL && configured_uri[0] != '\0' ? configured_uri : "qemu:///system");
         state->libvirt_connection = virConnectOpen(state->libvirt_uri);
         if (state->libvirt_connection == NULL) {
             clear_session(state);
             return FALSE;
         }
-        state->libvirt_domain = virDomainLookupByName(state->libvirt_connection, domain);
+        state->libvirt_domain = g_uuid_string_is_valid(domain)
+            ? virDomainLookupByUUIDString(state->libvirt_connection, domain)
+            : virDomainLookupByName(state->libvirt_connection, domain);
         if (state->libvirt_domain == NULL) {
             clear_session(state);
             return FALSE;
@@ -413,9 +416,12 @@ static gboolean wait_for_status(HelperState *state, guint timeout_ms) {
 static JsonNode *status_result(HelperState *state) {
     JsonBuilder *builder = json_builder_new();
     JsonNode *result;
-    gboolean clipboard = state->main_channel != NULL && state->main_open
+    gboolean connected = FALSE;
+    if (state->main_channel != NULL && state->main_open)
+        g_object_get(state->main_channel, "agent-connected", &connected, NULL);
+    gboolean clipboard = connected
         && spice_main_channel_agent_test_capability(state->main_channel, VD_AGENT_CAP_CLIPBOARD);
-    gboolean file_transfer = state->main_channel != NULL && state->main_open
+    gboolean file_transfer = connected
         && !spice_main_channel_agent_test_capability(state->main_channel, VD_AGENT_CAP_FILE_XFER_DISABLED);
     gint mouse_mode = 0;
     if (state->main_channel != NULL) g_object_get(state->main_channel, "mouse-mode", &mouse_mode, NULL);
@@ -423,7 +429,7 @@ static JsonNode *status_result(HelperState *state) {
     json_builder_set_member_name(builder, "mainChannel"); json_builder_add_string_value(builder, state->main_open ? "connected" : "disconnected");
     json_builder_set_member_name(builder, "inputsChannel"); json_builder_add_string_value(builder, state->inputs_open ? "connected" : "disconnected");
     json_builder_set_member_name(builder, "displayChannel"); json_builder_add_string_value(builder, state->display_open ? "connected" : "disconnected");
-    json_builder_set_member_name(builder, "agentConnected"); json_builder_add_boolean_value(builder, state->agent_connected || clipboard || file_transfer);
+    json_builder_set_member_name(builder, "agentConnected"); json_builder_add_boolean_value(builder, connected);
     json_builder_set_member_name(builder, "clipboard"); json_builder_add_boolean_value(builder, clipboard);
     json_builder_set_member_name(builder, "fileTransfer"); json_builder_add_boolean_value(builder, file_transfer);
     json_builder_set_member_name(builder, "mouseMode"); json_builder_add_int_value(builder, mouse_mode);
@@ -551,13 +557,13 @@ static void clipboard_selection_cb(SpiceMainChannel *channel, guint selection, g
     HelperState *state = user_data;
     Request *request = state->active;
     (void) channel;
-    if (request == NULL || g_strcmp0(request->operation, "clipboard.read") != 0
+    if (request == NULL || request->done || g_strcmp0(request->operation, "clipboard.read") != 0
         || selection != VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD || type != VD_AGENT_CLIPBOARD_UTF8_TEXT) return;
-    if (size > request->clipboard_max_bytes || !g_utf8_validate(data, size, NULL)) {
+    if (size > request->clipboard_max_bytes || (size > 0 && (data == NULL || !g_utf8_validate(data, size, NULL)))) {
         request_fail(request, "CLIPBOARD_TOO_LARGE", "Guest clipboard is invalid or exceeds the configured limit");
         return;
     }
-    request->clipboard_text = g_strndup(data, size);
+    request->clipboard_text = size > 0 ? g_strndup(data, size) : g_strdup("");
     request->clipboard_bytes = size;
     request_succeed(request);
 }
@@ -575,7 +581,7 @@ static gboolean clipboard_request_cb(SpiceMainChannel *channel, guint selection,
                                      gpointer user_data) {
     HelperState *state = user_data;
     Request *request = state->active;
-    if (request == NULL || g_strcmp0(request->operation, "clipboard.write") != 0
+    if (request == NULL || request->done || g_strcmp0(request->operation, "clipboard.write") != 0
         || selection != VD_AGENT_CLIPBOARD_SELECTION_CLIPBOARD || type != VD_AGENT_CLIPBOARD_UTF8_TEXT) return FALSE;
     spice_main_channel_clipboard_selection_notify(channel, selection, type,
                                                   (const guchar *) request->clipboard_text,
@@ -590,6 +596,12 @@ static gboolean do_clipboard(HelperState *state, Request *request, JsonObject *a
     guint64 timeout_ms = bounded_member(args, "timeoutMs", DEFAULT_TIMEOUT_MS, 120000u);
     guint32 type = VD_AGENT_CLIPBOARD_UTF8_TEXT;
     if (!wait_for_channels(state, FALSE, DEFAULT_TIMEOUT_MS) || state->main_channel == NULL || !state->main_open) {
+        request_fail(request, "SPICE_AGENT_DISCONNECTED", "SPICE guest agent is not connected");
+        return FALSE;
+    }
+    gboolean connected = FALSE;
+    g_object_get(state->main_channel, "agent-connected", &connected, NULL);
+    if (!connected) {
         request_fail(request, "SPICE_AGENT_DISCONNECTED", "SPICE guest agent is not connected");
         return FALSE;
     }
@@ -649,6 +661,12 @@ static gboolean do_file_transfer(HelperState *state, Request *request, JsonObjec
     GFileInfo *info;
     GError *error = NULL;
     if (!wait_for_channels(state, FALSE, DEFAULT_TIMEOUT_MS) || state->main_channel == NULL || !state->main_open) {
+        request_fail(request, "SPICE_AGENT_DISCONNECTED", "SPICE guest agent is not connected");
+        return FALSE;
+    }
+    gboolean connected = FALSE;
+    g_object_get(state->main_channel, "agent-connected", &connected, NULL);
+    if (!connected) {
         request_fail(request, "SPICE_AGENT_DISCONNECTED", "SPICE guest agent is not connected");
         return FALSE;
     }
@@ -831,6 +849,13 @@ static void handle_line(HelperState *state, const gchar *line) {
         || (g_strcmp0(transport, "libvirt-fd") == 0 && g_strcmp0(uri, "spice+libvirt-fd://local") != 0)
         || (g_strcmp0(transport, "uri") != 0 && g_strcmp0(transport, "libvirt-fd") != 0)) {
         emit_error(id, "INVALID_ARGUMENT", "Invalid version, identity, display endpoint, or arguments");
+        g_object_unref(parser);
+        return;
+    }
+    if (g_strcmp0(operation, "status") != 0 && g_strcmp0(operation, "mouse") != 0
+        && g_strcmp0(operation, "clipboard.read") != 0 && g_strcmp0(operation, "clipboard.write") != 0
+        && g_strcmp0(operation, "file.transfer") != 0 && g_strcmp0(operation, "drag-drop") != 0) {
+        emit_error(id, "INVALID_ARGUMENT", "SPICE operation is not allowlisted");
         g_object_unref(parser);
         return;
     }

@@ -1,4 +1,5 @@
 import { BoxesError } from "./errors.js";
+import { withPointerLock } from "./pointer-lock.js";
 import { parseCoordinates, asRecord, boundedInteger, enumValue, requireNameOrUuid } from "./validation.js";
 import { absoluteCoordinate, pixelCoordinate, probeQmp, sendQmpInput, type QmpButton, type QmpInputEvent } from "./qmp.js";
 import { requireRunningDomain } from "./libvirt.js";
@@ -91,10 +92,6 @@ function batchesForRequest(request: MouseRequest): QmpInputEvent[][] {
   }
   return [events];
 }
-
-// A press and its release must be atomic with respect to all other mouse
-// requests for the same domain, including requests using a different backend.
-const mouseQueues = new Map<string, Promise<void>>();
 
 async function sendMouseRequest(request: MouseRequest): Promise<Record<string, unknown>> {
   let endpoint: DisplayEndpoint | undefined;
@@ -193,16 +190,7 @@ export async function sendMouse(value: unknown): Promise<Record<string, unknown>
   const request = parseMouseRequest(value);
   const domain = await requireRunningDomain(request.nameOrUuid);
   const key = domain.UUID?.trim().toLowerCase() || request.nameOrUuid;
-  const previous = mouseQueues.get(key) ?? Promise.resolve();
-  const operation = previous.then(() => sendMouseRequest(request));
-  // Keep a settled tail even when a request fails, so later requests can proceed.
-  const tail = operation.then(() => undefined, () => undefined);
-  mouseQueues.set(key, tail);
-  try {
-    return await operation;
-  } finally {
-    if (mouseQueues.get(key) === tail) mouseQueues.delete(key);
-  }
+  return await withPointerLock(key, () => sendMouseRequest(request));
 }
 
 export function qmpEventsForTest(value: unknown): QmpInputEvent[] {

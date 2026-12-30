@@ -1,6 +1,7 @@
 import { sh } from "./exec.js";
 import { VIRSH, commonArgsFor, URIS, argsForDomain } from "./virsh.js";
 import { BoxesError } from "./errors.js";
+import { requireCliIdentifier } from "./validation.js";
 
 export type DomainState =
   | "running"
@@ -86,7 +87,7 @@ export async function listDomains(): Promise<DomainSummary[]> {
       } catch {
         d.uuid = "";
       }
-      const key = d.uuid || `${uri}:${d.name}`;
+      const key = `${uri}:${d.uuid || d.name}`;
       if (seen.has(key)) continue;
       seen.add(key);
       out.push(d);
@@ -174,6 +175,7 @@ export async function listSnapshots(nameOrUuid: string): Promise<SnapshotSummary
 }
 
 export async function createSnapshot(nameOrUuid: string, snapName: string, description?: string) {
+  requireCliIdentifier(snapName, "snapshot");
   const args = [...(await argsForDomain(nameOrUuid)), "snapshot-create-as", nameOrUuid, snapName];
   if (description) args.push("--description", description);
   await sh(VIRSH, args);
@@ -181,11 +183,13 @@ export async function createSnapshot(nameOrUuid: string, snapName: string, descr
 }
 
 export async function revertSnapshot(nameOrUuid: string, snapName: string) {
+  requireCliIdentifier(snapName, "snapshot");
   await sh(VIRSH, [...(await argsForDomain(nameOrUuid)), "snapshot-revert", nameOrUuid, snapName]);
   return { ok: true };
 }
 
 export async function deleteSnapshot(nameOrUuid: string, snapName: string) {
+  requireCliIdentifier(snapName, "snapshot");
   await sh(VIRSH, [...(await argsForDomain(nameOrUuid)), "snapshot-delete", nameOrUuid, "--snapshotname", snapName]);
   return { ok: true };
 }

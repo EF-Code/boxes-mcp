@@ -1,9 +1,10 @@
 import { BoxesError } from "./errors.js";
+import { withPointerLock } from "./pointer-lock.js";
 import { displayEndpoint } from "./display.js";
 import { callSpiceHelper, spiceHelperStatus } from "./spice.js";
 import { captureScreenshot } from "./screenshot.js";
 import { parseCoordinates, asRecord, boundedInteger, requireNameOrUuid } from "./validation.js";
-import { validateTransferSource, type TransferSource } from "./transfer.js";
+import { withStagedTransfer } from "./transfer.js";
 import { requireRunningDomain } from "./libvirt.js";
 
 export interface DragDropRequest {
@@ -85,7 +86,7 @@ function validateDragResult(value: unknown): {
     throw new BoxesError("BACKEND_UNAVAILABLE", "SPICE helper returned an invalid drag result");
   }
   const result = value as Record<string, unknown>;
-  if (typeof result.transferCompleted !== "boolean" || typeof result.mouseReleased !== "boolean"
+  if (result.transferCompleted !== true || result.mouseReleased !== true
     || !["yes", "no", "unknown"].includes(result.applicationAccepted as string)
     || !Array.isArray(result.evidence) || result.evidence.some(item => typeof item !== "string")) {
     throw new BoxesError("BACKEND_UNAVAILABLE", "SPICE helper did not return complete drag evidence");
@@ -111,52 +112,56 @@ export function parseDragDropRequest(value: unknown): DragDropRequest {
 
 export async function dragDrop(value: unknown): Promise<unknown> {
   const request = parseDragDropRequest(value);
-  await requireRunningDomain(request.nameOrUuid);
-  const source: TransferSource = await validateTransferSource(request.sourcePath);
-  const endpoint = await displayEndpoint(request.nameOrUuid);
-  if (endpoint.protocol !== "spice") throw new BoxesError("UNSUPPORTED_DISPLAY", "Drag-and-drop requires a SPICE display");
-  const status = await spiceHelperStatus(request.nameOrUuid, endpoint);
-  if (status.mainChannel !== "connected" || status.inputsChannel !== "connected" || status.displayChannel !== "connected") {
-    throw new BoxesError("SPICE_CAPABILITY_MISSING", "SPICE main, display, and inputs channels must be connected");
-  }
-  if (!status.fileTransfer) throw new BoxesError("SPICE_CAPABILITY_MISSING", "SPICE file transfer is not available");
-  const result = await callSpiceHelper({
-    operation: "drag-drop",
-    domain: request.nameOrUuid,
-    display: endpoint,
-    arguments: {
-      sourcePath: source.sourcePath,
-      x: request.x,
-      y: request.y,
-      coordinateSpace: request.coordinateSpace,
-      width: request.width,
-      height: request.height,
-      maxBytes: source.bytes,
-      timeoutMs: request.timeoutMs
+  const domain = await requireRunningDomain(request.nameOrUuid);
+  const key = domain.UUID?.trim().toLowerCase() || request.nameOrUuid;
+  return await withPointerLock(key, async () => {
+    const endpoint = await displayEndpoint(request.nameOrUuid);
+    if (endpoint.protocol !== "spice") throw new BoxesError("UNSUPPORTED_DISPLAY", "Drag-and-drop requires a SPICE display");
+    const status = await spiceHelperStatus(request.nameOrUuid, endpoint);
+    if (status.mainChannel !== "connected" || status.inputsChannel !== "connected" || status.displayChannel !== "connected") {
+      throw new BoxesError("SPICE_CAPABILITY_MISSING", "SPICE main, display, and inputs channels must be connected");
     }
+    if (!status.fileTransfer) throw new BoxesError("SPICE_CAPABILITY_MISSING", "SPICE file transfer is not available");
+    return await withStagedTransfer(request.sourcePath, async (source, stagedPath) => {
+      const result = await callSpiceHelper({
+        operation: "drag-drop",
+        domain: request.nameOrUuid,
+        display: endpoint,
+        arguments: {
+          sourcePath: stagedPath,
+          x: request.x,
+          y: request.y,
+          coordinateSpace: request.coordinateSpace,
+          width: request.width,
+          height: request.height,
+          maxBytes: source.bytes,
+          timeoutMs: request.timeoutMs
+        }
+      });
+      let postActionScreenshot: { captured: boolean; mimeType?: string; width?: number; height?: number; errorCode?: string };
+      try {
+        const screenshot = await captureScreenshot({ nameOrUuid: request.nameOrUuid, screen: 0, backend: "libvirt" });
+        postActionScreenshot = {
+          captured: true,
+          mimeType: screenshot.mimeType,
+          width: screenshot.width,
+          height: screenshot.height
+        };
+      } catch (error) {
+        postActionScreenshot = {
+          captured: false,
+          errorCode: error instanceof BoxesError ? error.code : "BACKEND_UNAVAILABLE"
+        };
+      }
+      return {
+        ok: true,
+        backend: "spice",
+        source: { basename: source.basename, bytes: source.bytes },
+        result: {
+          ...validateDragResult(result),
+          postActionScreenshot
+        }
+      };
+    });
   });
-  let postActionScreenshot: { captured: boolean; mimeType?: string; width?: number; height?: number; errorCode?: string };
-  try {
-    const screenshot = await captureScreenshot({ nameOrUuid: request.nameOrUuid, screen: 0, backend: "libvirt" });
-    postActionScreenshot = {
-      captured: true,
-      mimeType: screenshot.mimeType,
-      width: screenshot.width,
-      height: screenshot.height
-    };
-  } catch (error) {
-    postActionScreenshot = {
-      captured: false,
-      errorCode: error instanceof BoxesError ? error.code : "BACKEND_UNAVAILABLE"
-    };
-  }
-  return {
-    ok: true,
-    backend: "spice",
-    source: { basename: source.basename, bytes: source.bytes },
-    result: {
-      ...validateDragResult(result),
-      postActionScreenshot
-    }
-  };
 }

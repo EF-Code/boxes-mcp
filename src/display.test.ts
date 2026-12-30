@@ -35,4 +35,10 @@ describe("display endpoint parsing", () => {
       transport: "libvirt-fd"
     });
   });
+  it("rejects unsupported display protocols and malformed TLS ports", () => {
+    expect(() => parseDisplayEndpoint("file:///dummy")).toThrow(/protocol/);
+    expect(() => parseDisplayEndpoint("spice://localhost:5900?tls-port=65536")).toThrow(/TLS port/);
+    expect(() => parseDisplayEndpoint("spice://localhost:5900?tls-port=5901&tls-port=5902")).toThrow(/TLS port/);
+  });
+
 });

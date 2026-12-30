@@ -110,4 +110,18 @@ describe("QMP adapter", () => {
     await expect(sendQmpInput("vm", Array(65).fill({ type: "abs", data: { axis: "x", value: 1 } })))
       .rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
   });
+  it.each(["null", "[]", "{}", '{"error":null}', '{"error":{},"return":{}}'])("rejects invalid QMP success envelopes: %s", async stdout => {
+    vi.mocked(exec.sh).mockImplementation(async (_command, args) => ({
+      stdout: args.includes("dominfo") ? "" : stdout, stderr: ""
+    }));
+    await expect(qmpExecute("vm-envelope", "query-mice")).rejects.toMatchObject({ code: "QMP_UNAVAILABLE" });
+  });
+
+  it("rejects unallowlisted runtime commands and malformed events before backend access", async () => {
+    await expect(qmpExecute("vm", "invalid-command" as any)).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    await expect(qmpExecute("vm", "query-mice", { arbitrary: true })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    await expect(qmpExecute("vm", "input-send-event", { events: [{ type: "btn", data: { button: "left", down: "false" } }] })).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    expect(vi.mocked(exec.sh)).not.toHaveBeenCalled();
+  });
+
 });

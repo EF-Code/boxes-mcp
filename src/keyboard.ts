@@ -56,11 +56,11 @@ export function parseKeyboardRequest(value: unknown): KeyboardRequest {
   }
   const keys = args.keys.map((key, index) => {
     const publicName = requireString(key, `keys[${index}]`, "INVALID_KEY").toUpperCase();
-    if (!(publicName in KEY_NAMES)) throw new BoxesError("INVALID_KEY", `Unsupported key: ${publicName}`);
+    if (!Object.hasOwn(KEY_NAMES, publicName)) throw new BoxesError("INVALID_KEY", `Unsupported key: ${publicName}`);
     return publicName;
   });
-  if (new Set(keys).size !== keys.length) {
-    throw new BoxesError("INVALID_KEY", "keys must not contain duplicates");
+  if (new Set(keys.map(key => KEY_NAMES[key])).size !== keys.length) {
+    throw new BoxesError("INVALID_KEY", "keys must not contain duplicates (including physical key aliases)");
   }
   return {
     nameOrUuid: requireNameOrUuid(args),

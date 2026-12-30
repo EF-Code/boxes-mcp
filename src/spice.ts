@@ -1,7 +1,7 @@
-import { constants, existsSync, accessSync } from "node:fs";
+import { constants, accessSync, statSync } from "node:fs";
+import { resolve } from "node:path";
 import { spawn, type ChildProcessByStdio } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { StringDecoder } from "node:string_decoder";
 import type { Readable, Writable } from "node:stream";
 import { BoxesError, type BoxesErrorCode } from "./errors.js";
 import { parseEnvironmentInteger } from "./validation.js";
@@ -168,10 +168,12 @@ export function parseSpiceMouseResult(value: unknown): SpiceMouseResult {
 
 export function spiceHelperPath(): string | undefined {
   const configured = process.env.BOXES_SPICE_HELPER?.trim();
-  if (!configured || !existsSync(configured)) return undefined;
+  if (!configured) return undefined;
   try {
-    accessSync(configured, constants.X_OK);
-    return configured;
+    const path = resolve(configured);
+    accessSync(path, constants.X_OK);
+    if (!statSync(path).isFile()) return undefined;
+    return path;
   } catch {
     return undefined;
   }
@@ -196,7 +198,8 @@ function helperError(response: SpiceHelperResponse): BoxesError {
   const code = supported.has(response.error?.code as BoxesErrorCode)
     ? response.error?.code as BoxesErrorCode
     : "SPICE_UNAVAILABLE";
-  return new BoxesError(code, response.error?.message || "SPICE helper operation failed");
+  // Do not expose arbitrary native/backend strings in the MCP result.
+  return new BoxesError(code, "SPICE helper operation failed");
 }
 
 function responseError(message: string, cause?: unknown): BoxesError {
@@ -217,12 +220,12 @@ export class SpiceHelperClient {
   private child?: SpiceChild;
   private childPath?: string;
   private frameBuffer = "";
-  private readonly decoder = new StringDecoder("utf8");
   private readonly pending = new Map<string, PendingRequest>();
 
   public constructor(private readonly maxLineBytes = MAX_HELPER_LINE_BYTES) {}
 
   public async request(operation: SpiceOperation, options: { signal?: AbortSignal } = {}): Promise<unknown> {
+    if (options.signal?.aborted) throw new BoxesError("OPERATION_CANCELLED", "SPICE helper operation was cancelled before submission");
     const helper = spiceHelperPath();
     if (!helper) throw new BoxesError("SPICE_UNAVAILABLE", "BOXES_SPICE_HELPER is not configured or executable");
     if (!operation.domain || operation.display.protocol !== "spice") {
@@ -235,7 +238,8 @@ export class SpiceHelperClient {
     // Resolve before spawning so no await sits between child creation and the
     // first stdin write; an abort during resolution must never orphan a child.
     const libvirtUri = await resolveDomainUri(operation.domain);
-    const child = this.ensureChild(helper);
+    if (options.signal?.aborted) throw new BoxesError("OPERATION_CANCELLED", "SPICE helper operation was cancelled before submission");
+    if (this.pending.size >= MAX_PENDING_REQUESTS) throw new BoxesError("BACKEND_UNAVAILABLE", "Too many pending SPICE helper requests");
     const id = `boxes-${randomUUID()}`;
     const request: SpiceHelperRequest = {
       version: SPICE_PROTOCOL_VERSION,
@@ -253,6 +257,7 @@ export class SpiceHelperClient {
       throw new BoxesError("INVALID_ARGUMENT", "SPICE helper request exceeds the protocol frame limit");
     }
     const timeoutMs = operationTimeoutMs(operation);
+    const child = this.ensureChild(helper);
 
     return await new Promise((resolve, reject) => {
       if (options.signal?.aborted) {
@@ -271,7 +276,9 @@ export class SpiceHelperClient {
       this.pending.set(id, { resolve, reject, timer, abortCleanup });
       options.signal?.addEventListener("abort", onAbort, { once: true });
       try {
-        child.stdin.write(`${line}\n`);
+        child.stdin.write(`${line}\n`, error => {
+          if (error && this.child === child) this.failChild(responseError("Unable to write to the SPICE helper", error));
+        });
       } catch (error) {
         clearTimeout(timer);
         abortCleanup?.();
@@ -297,7 +304,8 @@ export class SpiceHelperClient {
     this.childPath = helper;
     this.frameBuffer = "";
     child.stdout.setEncoding("utf8");
-    child.stdout.on("data", chunk => this.consume(chunk as string));
+    child.stdout.on("data", chunk => { if (this.child === child) this.consume(chunk as string, child); });
+    child.stdin.on("error", error => { if (this.child === child) this.failChild(responseError("SPICE helper input failed", error)); });
     child.on("error", error => {
       if (this.child === child) this.failChild(responseError("SPICE helper failed", error));
     });
@@ -312,18 +320,20 @@ export class SpiceHelperClient {
     return child;
   }
 
-  private consume(chunk: string): void {
-    this.frameBuffer += this.decoder.write(chunk);
-    if (Buffer.byteLength(this.frameBuffer, "utf8") > this.maxLineBytes) {
-      this.failChild(responseError("SPICE helper response exceeded the protocol frame limit"));
-      return;
-    }
+  private consume(chunk: string, child: SpiceChild): void {
+    // setEncoding on this child stream already preserves UTF-8 boundaries.
+    // Check complete frames one by one; multiple valid frames can arrive
+    // in a single data event. Never accept data from a retired helper.
+    this.frameBuffer += chunk;
     let newline = this.frameBuffer.indexOf("\n");
-    while (newline >= 0) {
+    while (newline >= 0 && this.child === child) {
       const line = this.frameBuffer.slice(0, newline).replace(/\r$/, "");
       this.frameBuffer = this.frameBuffer.slice(newline + 1);
       if (line.length > 0) this.consumeResponse(line);
       newline = this.frameBuffer.indexOf("\n");
+    }
+    if (this.child === child && Buffer.byteLength(this.frameBuffer, "utf8") > this.maxLineBytes) {
+      this.failChild(responseError("SPICE helper response exceeded the protocol frame limit"));
     }
   }
 
@@ -339,7 +349,7 @@ export class SpiceHelperClient {
       this.failChild(responseError("SPICE helper returned invalid JSON", error));
       return;
     }
-    if (response.version !== SPICE_PROTOCOL_VERSION || typeof response.id !== "string") {
+    if (!isObject(response) || response.version !== SPICE_PROTOCOL_VERSION || typeof response.id !== "string") {
       this.failChild(responseError("SPICE helper returned an invalid response envelope"));
       return;
     }
