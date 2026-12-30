@@ -1,0 +1,157 @@
+name: Publish to npm
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish.yml'
+  push:
+    tags:
+      - 'v[0-9]*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Exact package.json version (e.g. 2.1.0)'
+        required: true
+        type: string
+      publish:
+        description: 'Publish to npm; leave unchecked for a release rehearsal'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Verify and package
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      integrity: ${{ steps.pack.outputs.integrity }}
+
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Validate release source and version
+        id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          node -e 'const p=require("./package.json"); if(p.name!=="boxes-mcp" || !/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(p.version)) process.exit(1)'
+          version=$(node -p 'require("./package.json").version')
+          if [ "$EVENT" = 'push' ]; then
+            test "$REF" = "refs/tags/v$version"
+            git merge-base --is-ancestor HEAD origin/main
+          elif [ "$EVENT" = 'workflow_dispatch' ]; then
+            test "$REF" = 'refs/heads/main'
+            test "$REQUESTED_VERSION" = "$version"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit dependencies
+        run: npm audit --audit-level=high
+
+      - name: Build and test
+        run: |
+          npm run build
+          npm test
+          npm run test:protocol
+
+      - name: Verify native helper
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libspice-client-glib-2.0-dev libjson-glib-dev libglib2.0-dev libvirt-dev libspice-protocol-dev
+          npm run test:spice-helper
+
+      - name: Package the tested release
+        id: pack
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/boxes-release"
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/boxes-release"
+          tarball="$RUNNER_TEMP/boxes-release/boxes-mcp-$VERSION.tgz"
+          test -f "$tarball"
+          tar -xOf "$tarball" package/package.json | node -e 'let s=""; process.stdin.on("data",d=>s+=d); process.stdin.on("end",()=>{const p=JSON.parse(s); if(p.name!=="boxes-mcp" || p.version!==process.env.VERSION) process.exit(1)})'
+          integrity=$(node -e 'const fs=require("node:fs"), crypto=require("node:crypto"); console.log("sha512-"+crypto.createHash("sha512").update(fs.readFileSync(process.argv[1])).digest("base64"))' "$tarball")
+          echo "integrity=$integrity" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: boxes-mcp-package
+          path: ${{ runner.temp }}/boxes-release/boxes-mcp-${{ steps.version.outputs.version }}.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish verified package (OIDC)
+    needs: build
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: boxes-mcp-package
+          path: release
+
+      - name: Validate the artifact and registry state
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          EXPECTED_INTEGRITY: ${{ needs.build.outputs.integrity }}
+        run: |
+          node -e 'const v=process.argv[1].split(".").map(Number); if(v[0]<11 || (v[0]===11 && (v[1]<5 || (v[1]===5 && v[2]<1)))) process.exit(1)' "$(npm --version)"
+          tarball="release/boxes-mcp-$VERSION.tgz"
+          actual=$(node -e 'const fs=require("node:fs"), crypto=require("node:crypto"); console.log("sha512-"+crypto.createHash("sha512").update(fs.readFileSync(process.argv[1])).digest("base64"))' "$tarball")
+          test "$actual" = "$EXPECTED_INTEGRITY"
+          npm view boxes-mcp versions --json | node -e 'let s=""; process.stdin.on("data",d=>s+=d); process.stdin.on("end",()=>{const v=JSON.parse(s); if([v].flat().includes(process.env.VERSION)){console.error("Version already exists");process.exit(1)}})'
+
+      - name: Publish with npm trusted publishing
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: npm publish "release/boxes-mcp-$VERSION.tgz" --access public --ignore-scripts
+
+      - name: Verify npm registry integrity
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          EXPECTED_INTEGRITY: ${{ needs.build.outputs.integrity }}
+        run: |
+          for attempt in 1 2 3 4 5; do
+            actual=$(npm view "boxes-mcp@$VERSION" dist.integrity 2>/dev/null || true)
+            if [ "$actual" = "$EXPECTED_INTEGRITY" ]; then
+              echo "Verified boxes-mcp@$VERSION on npm"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "Published version integrity could not be confirmed" >&2
+          exit 1
