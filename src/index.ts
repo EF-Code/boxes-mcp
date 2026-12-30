@@ -14,7 +14,7 @@ export * from "./setup.js";
 
 async function runServer(): Promise<void> {
   const server = new Server(
-    { name: "boxes-mcp", version: "0.1.0" },
+    { name: "boxes-mcp", version: "2.1.0" },
     { capabilities: { tools: {} } }
   );
 
